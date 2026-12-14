@@ -16,6 +16,13 @@ Format based on Path of Building changelog style, adapted for MCP tooling.
 * The live PoB bridge host is configurable with `POE2_MCP_POB_HOST` (default `127.0.0.1`); the image sets it to `host.docker.internal` so the `pob_*` tools reach PoB on the host. `pob_status` shows the host it checked
 * Document client setup, settings, local-file mounts and the data volume in the README
 
+--- Path of Building import ---
+* `import_pob` reads config inputs from the active `<ConfigSet>`, where current PoB files keep them. Quest rewards (resistances, charm slots) and boss settings were all dropped before
+* Ascendancy nodes are split out of the passive tree: `tree.ascendancy_nodes` lists them with name, kind and stats, `tree.ascendancy_points` counts the allocated ones, and `tree.total_points` no longer counts them as passive points
+* Item mods are parsed by structure (everything after `Implicits: N`) instead of by `+`/`%`, so "Adds 6 to 13 Physical Damage", "Gain 35 Mana per enemy killed" and mods without numbers are kept. New `implicit_mods`, `explicit_mods` and `corrupted` fields; PoB markup and other variants' lines are removed
+* `stats` now returns PoB's own calculated values saved with the build (`<PlayerStat>`, `<MinionStat>`) instead of a placeholder
+* Only the active tree spec, skill set and item set are read; skill groups carry their `source` (for example `Tree:30726` for skills granted by a passive)
+
 --- Licensing ---
 * Relicense from MIT to GNU AGPL v3 or later (AGPL-3.0-or-later), copyright Porter Tech LLC. Earlier releases (v1.0.0 on PyPI, GitHub releases up to `data-v1.0.0-1`) stay available under MIT
 * Add `NOTICE` with the copyright, the Grinding Gear Games fan-project disclaimer, the contribution policy and third-party notices (Path of Building Community data, early MIT contributions)

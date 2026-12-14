@@ -54,6 +54,9 @@ class AscendancyNode:
     stat_effects: Dict[str, Any] = field(default_factory=dict)
     is_notable: bool = False
     is_keystone: bool = False
+    # Node kind from the 1.0 dataset: "start", "small", "notable" or "keystone"
+    # ("" for records without one). The "start" node costs no ascendancy point.
+    kind: str = ""
     # Swap-in ascendancies (Abyssal Lich): the base-ascendancy graph node this
     # row takes the place of (ascendancypassiveskilloverrides.datc64).
     replaces: Optional[str] = None
@@ -338,6 +341,7 @@ class AscendancyResolver:
             stats=node_data.get("stats", []),
             is_notable=node_data.get("kind", "notable") == "notable",
             is_keystone=node_data.get("kind") == "keystone",
+            kind=node_data.get("kind", ""),
             replaces=str(replaces) if replaces is not None else None,
             replaces_name=node_data.get("replaces_name"),
             off_graph=off_graph,
