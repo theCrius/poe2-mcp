@@ -6,16 +6,121 @@ Complete XML parser for PoB builds
 import base64
 import binascii
 import logging
+import re
 import xml.etree.ElementTree as ET
 import zlib
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
 # Standard base64 alphabet (post URL-safe normalisation) — used to pinpoint
 # corrupt characters in share codes instead of surfacing a raw binascii error.
 _B64_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+
+# PoB item-text markup prefixed to mod lines: {crafted}, {tags:life},
+# {range:0.5}, {variant:1,2}, {rune}, {fractured}, ...
+_MOD_MARKUP = re.compile(r"^((?:\{[^}]*\})*)(.*)$")
+_VARIANT_TAG = re.compile(r"\{variant:([\d,]+)\}")
+_IMPLICITS_LINE = re.compile(r"^Implicits:\s*(\d+)\s*$", re.IGNORECASE)
+_SELECTED_VARIANT = re.compile(r"^Selected Variant:\s*(\d+)\s*$", re.IGNORECASE)
+
+# "Key: value" header lines PoB writes between the base type and the mods.
+# Only consulted for item text with no "Implicits: N" line (older exports);
+# with it, everything after that line is a mod.
+_ITEM_META_KEYS = frozenset(
+    {
+        "armour",
+        "catalyst",
+        "catalyst quality",
+        "crafted",
+        "energy shield",
+        "evasion",
+        "evasion rating",
+        "has alt variant",
+        "implicits",
+        "item class",
+        "item level",
+        "league",
+        "level",
+        "levelreq",
+        "limited to",
+        "prefix",
+        "quality",
+        "radius",
+        "rarity",
+        "requires",
+        "rune",
+        "selected variant",
+        "sockets",
+        "source",
+        "spirit",
+        "suffix",
+        "talisman tier",
+        "unique id",
+        "variant",
+        "ward",
+    }
+)
+
+# Single-word item flags that PoB writes as lines of their own.
+_ITEM_FLAGS = frozenset({"corrupted", "mirrored", "split", "sanctified", "unmodifiable"})
+
+_ascendancy_resolver: Any = None
+
+
+def _get_ascendancy_resolver() -> Any:
+    """Shared AscendancyResolver, loaded on first use; None if unavailable."""
+    global _ascendancy_resolver
+    if _ascendancy_resolver is None:
+        try:
+            try:
+                from ..parsers.ascendancy_resolver import AscendancyResolver
+            except ImportError:
+                from src.parsers.ascendancy_resolver import AscendancyResolver
+            _ascendancy_resolver = AscendancyResolver()
+        except Exception as e:  # missing data must not break imports
+            logger.warning(f"Ascendancy data unavailable; nodes won't be classified: {e}")
+            _ascendancy_resolver = False
+    return _ascendancy_resolver or None
+
+
+def _active_child(
+    parent: ET.Element, tag: str, active_attr: str, by_index: bool = False
+) -> Optional[ET.Element]:
+    """Return the active <tag> child of ``parent``, or the first one.
+
+    PoB keeps several sets (config sets, item sets, skill sets, tree specs)
+    and records which one is active in an attribute of the parent:
+    ``<Config activeConfigSet="2">``. Sets are matched on their ``id``,
+    except tree specs, which PoB indexes by position (1-based).
+    """
+    children = parent.findall(tag)
+    if not children:
+        return None
+    active = (parent.get(active_attr) or "").strip()
+    if active:
+        if by_index:
+            if active.isdigit() and 1 <= int(active) <= len(children):
+                return children[int(active) - 1]
+        else:
+            for child in children:
+                if child.get("id") == active:
+                    return child
+    return children[0]
+
+
+def _to_number(value: Optional[str]) -> Any:
+    """Convert a PoB stat value to int or float; keep anything else as-is."""
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except ValueError:
+        return value
+    if number != number or number in (float("inf"), float("-inf")):  # nan / inf
+        return value
+    return int(number) if number.is_integer() else number
 
 
 class PoBImporter:
@@ -232,9 +337,11 @@ class PoBImporter:
         if items_elem is None:
             return items
 
-        # id -> slot name from the default ItemSet's Slot assignments
+        # id -> slot name from the active ItemSet's Slot assignments
         slot_by_item_id: Dict[str, str] = {}
-        item_set = items_elem.find("ItemSet") or root.find(".//ItemSet")
+        item_set = _active_child(items_elem, "ItemSet", "activeItemSet")
+        if item_set is None:
+            item_set = root.find(".//ItemSet")
         if item_set is not None:
             for slot_elem in item_set.findall("Slot"):
                 item_id = slot_elem.get("itemId")
@@ -322,6 +429,11 @@ class PoBImporter:
         elif lines:
             name = lines[0]
 
+        header_len = (rarity_idx + 1 if rarity_idx is not None else 0) + 1
+        if base_type:
+            header_len += 1
+        implicit_mods, explicit_mods, flags = self._split_mods(lines, header_len)
+
         return {
             "name": name,
             "type_line": base_type,
@@ -329,7 +441,10 @@ class PoBImporter:
             "item_level": self._extract_item_level(text),
             "rarity": self._extract_rarity(text),
             "requirements": self._extract_requirements(text),
-            "mods": self._extract_mods(text),
+            "mods": implicit_mods + explicit_mods,
+            "implicit_mods": implicit_mods,
+            "explicit_mods": explicit_mods,
+            "corrupted": "corrupted" in flags,
             "full_text": text,
         }
 
@@ -370,23 +485,57 @@ class PoBImporter:
 
         return reqs
 
-    def _extract_mods(self, text: str) -> List[str]:
-        """Extract item mods/affixes"""
-        # This is simplified - full implementation would parse all mod lines
-        lines = text.split("\n")
-        mods = []
+    @staticmethod
+    def _split_mods(lines: List[str], header_len: int) -> Tuple[List[str], List[str], List[str]]:
+        """Split stripped item-text lines into (implicits, explicits, flags).
 
-        # Skip header lines and find mod lines (usually between separators)
-        in_mods = False
+        PoB item text is: Rarity, name, base type, "Key: value" header lines,
+        then ``Implicits: N``, then N implicit mods, then the explicit mods.
+        Everything after ``Implicits: N`` is a mod, whatever its wording
+        ("Adds 6 to 13 Physical Damage", "Engage applies Parried on Hit"),
+        apart from flag lines such as "Corrupted". Text without that line
+        (older exports) falls back to skipping known "Key: value" headers.
+
+        Mod lines lose their PoB markup ({crafted}, {tags:...}, {range:...}).
+        Lines tagged {variant:N} are kept only for the item's
+        ``Selected Variant``.
+        """
+        selected_variant: Optional[str] = None
         for line in lines:
-            line = line.strip()
-            if not line:
-                continue
-            # Mod lines typically contain numbers and stats
-            if any(char.isdigit() for char in line) and "+" in line or "%" in line:
-                mods.append(line)
+            match = _SELECTED_VARIANT.match(line)
+            if match:
+                selected_variant = match.group(1)
+                break
 
-        return mods
+        implicits_idx = next((i for i, ln in enumerate(lines) if _IMPLICITS_LINE.match(ln)), None)
+        if implicits_idx is not None:
+            implicit_count = int(_IMPLICITS_LINE.match(lines[implicits_idx]).group(1))
+            body = lines[implicits_idx + 1 :]
+        else:
+            implicit_count = 0
+            body = [
+                ln
+                for ln in lines[header_len:]
+                if ln.split(":", 1)[0].strip().lower() not in _ITEM_META_KEYS
+            ]
+
+        implicit_mods: List[str] = []
+        explicit_mods: List[str] = []
+        flags: List[str] = []
+        for position, line in enumerate(body):
+            if line.lower() in _ITEM_FLAGS:
+                flags.append(line.lower())
+                continue
+            markup, mod_text = _MOD_MARKUP.match(line).groups()
+            variant = _VARIANT_TAG.search(markup)
+            if variant and selected_variant and selected_variant not in variant.group(1).split(","):
+                continue
+            mod_text = mod_text.strip()
+            if not mod_text:
+                continue
+            (implicit_mods if position < implicit_count else explicit_mods).append(mod_text)
+
+        return implicit_mods, explicit_mods, flags
 
     def _parse_skills(self, root: ET.Element) -> List[Dict[str, Any]]:
         """
@@ -399,27 +548,35 @@ class PoBImporter:
         if skills_elem is None:
             return skills
 
-        for skill_set in skills_elem.findall("SkillSet"):
-            for skill in skill_set.findall("Skill"):
-                skill_data = {
-                    "label": skill.get("label", ""),
-                    "enabled": skill.get("enabled", "true") == "true",
-                    "slot": skill.get("slot"),
-                    "gems": [],
+        # Only the active skill set: reading every set lists each group once
+        # per set. Older files put <Skill> directly under <Skills>.
+        skill_set = _active_child(skills_elem, "SkillSet", "activeSkillSet")
+        container = skill_set if skill_set is not None else skills_elem
+
+        for skill in container.findall("Skill"):
+            skill_data = {
+                "label": skill.get("label", ""),
+                "enabled": skill.get("enabled", "true") == "true",
+                "slot": skill.get("slot"),
+                # Where the group comes from when the player didn't socket it:
+                # "Tree:<node id>" for skills granted by a passive or
+                # ascendancy node, "Default Attack" for weapon attacks.
+                "source": skill.get("source"),
+                "gems": [],
+            }
+
+            # Parse gems in this skill group
+            for gem in skill.findall("Gem"):
+                gem_data = {
+                    "name": gem.get("nameSpec", gem.get("gemId", "Unknown")),
+                    "level": int(gem.get("level", 1)),
+                    "quality": int(gem.get("quality", 0)),
+                    "enabled": gem.get("enabled", "true") == "true",
+                    "skill_id": gem.get("skillId"),
                 }
+                skill_data["gems"].append(gem_data)
 
-                # Parse gems in this skill group
-                for gem in skill.findall("Gem"):
-                    gem_data = {
-                        "name": gem.get("nameSpec", gem.get("gemId", "Unknown")),
-                        "level": int(gem.get("level", 1)),
-                        "quality": int(gem.get("quality", 0)),
-                        "enabled": gem.get("enabled", "true") == "true",
-                        "skill_id": gem.get("skillId"),
-                    }
-                    skill_data["gems"].append(gem_data)
-
-                skills.append(skill_data)
+            skills.append(skill_data)
 
         return skills
 
@@ -431,34 +588,75 @@ class PoBImporter:
         if tree_elem is None:
             return {}
 
-        # Parse allocated nodes
-        spec_elem = tree_elem.find("Spec")
-        allocated_nodes = []
+        # The active spec: PoB keeps one per saved tree, indexed by position
+        spec_elem = _active_child(tree_elem, "Spec", "activeSpec", by_index=True)
+        allocated_nodes: List[int] = []
 
         if spec_elem is not None:
             nodes_str = spec_elem.get("nodes", "")
             if nodes_str:
                 allocated_nodes = [int(node) for node in nodes_str.split(",") if node.strip()]
 
-        tree_data = {
+        # PoB lists ascendancy nodes in the same "nodes" attribute as the main
+        # tree. Split them out so ascendancy points aren't counted as passive
+        # points and the ascendancy allocation is visible.
+        passive_nodes: List[int] = []
+        ascendancy_nodes: List[Dict[str, Any]] = []
+        resolver = _get_ascendancy_resolver()
+        for node_id in allocated_nodes:
+            node = resolver.get_node(node_id, include_off_graph=True) if resolver else None
+            if node is None:
+                passive_nodes.append(node_id)
+                continue
+            ascendancy_nodes.append(
+                {
+                    "id": node_id,
+                    "name": node.name,
+                    "ascendancy": node.ascendancy,
+                    "kind": node.kind,
+                    "stats": node.stats,
+                }
+            )
+
+        tree_data: Dict[str, Any] = {
+            # Every allocated node id, ascendancy nodes included
             "allocated_nodes": allocated_nodes,
-            "total_points": len(allocated_nodes),
-            "ascendancy_nodes": [],  # Could parse separately
+            "passive_nodes": passive_nodes,
+            "total_points": len(passive_nodes),
+            "ascendancy_nodes": ascendancy_nodes,
+            # The ascendancy's start node is allocated for free
+            "ascendancy_points": sum(1 for n in ascendancy_nodes if n["kind"] != "start"),
+            "tree_version": spec_elem.get("treeVersion") if spec_elem is not None else None,
             "mastery_effects": {},  # PoE 2 masteries
         }
+        if resolver is None:
+            tree_data["ascendancy_nodes_note"] = (
+                "Ascendancy data unavailable: ascendancy nodes are counted as passive nodes"
+            )
 
         return tree_data
 
     def _parse_config(self, root: ET.Element) -> Dict[str, Any]:
         """
         Parse configuration options
-        These affect calculations (boss, map mods, etc.)
-        """
-        config = {}
-        config_elem = root.find("./Config")
+        These affect calculations (boss, map mods, quest rewards, etc.)
 
-        if config_elem is not None:
-            for input_elem in config_elem.findall("Input"):
+        Current PoB files keep the inputs in the active
+        ``<ConfigSet>`` inside ``<Config>``; older files put them directly
+        under ``<Config>``. Both are read, the active set taking precedence.
+        """
+        config: Dict[str, Any] = {}
+        config_elem = root.find("./Config")
+        if config_elem is None:
+            return config
+
+        sources = [config_elem]
+        config_set = _active_child(config_elem, "ConfigSet", "activeConfigSet")
+        if config_set is not None:
+            sources.append(config_set)
+
+        for source in sources:
+            for input_elem in source.findall("Input"):
                 name = input_elem.get("name")
                 value = (
                     input_elem.get("string")
@@ -472,9 +670,33 @@ class PoBImporter:
 
     def _extract_stats(self, root: ET.Element) -> Dict[str, Any]:
         """
-        Extract calculated stats if available
-        Note: PoB calculates these, they're not always in the XML
+        Extract the stats PoB calculated for the build when it was saved.
+
+        PoB writes its own calculation results into the build as
+        ``<PlayerStat stat="Life" value="1621"/>`` (and ``<MinionStat>`` for
+        minion builds) under ``<Build>``. They reflect the build's active
+        config at save time. Share codes and older files may not have them.
         """
-        # This is a placeholder - actual stat extraction would require
-        # running PoB's calculation engine or parsing build notes
-        return {"note": "Stats must be calculated using PoB engine or extracted from character API"}
+        build_elem = root.find("./Build")
+        player: Dict[str, Any] = {}
+        minion: Dict[str, Any] = {}
+        if build_elem is not None:
+            for tag, target in (("PlayerStat", player), ("MinionStat", minion)):
+                for stat_elem in build_elem.findall(tag):
+                    name = stat_elem.get("stat")
+                    if name:
+                        target[name] = _to_number(stat_elem.get("value"))
+
+        if not player and not minion:
+            return {
+                "note": "No calculated stats saved in this build. Open and save it in "
+                "Path of Building to include them."
+            }
+
+        stats: Dict[str, Any] = {
+            "source": "Path of Building's own calculation, saved with the build",
+            "player": player,
+        }
+        if minion:
+            stats["minion"] = minion
+        return stats
